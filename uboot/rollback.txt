@@ -1,0 +1,3 @@
+# Boot the original vendor FIT kept on userdata (p7) - recovery path.
+ext4load mmc 0:7 0x20000000 boot_orig.bin
+boot_fit 0x20000000

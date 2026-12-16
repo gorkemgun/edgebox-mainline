@@ -1,0 +1,128 @@
+diff --git a/arch/arm64/boot/dts/rockchip/rk3588s-rock-5a.dts b/arch/arm64/boot/dts/rockchip/rk3588s-rock-5a.dts
+index a76734da9..3728f8bba 100644
+--- a/arch/arm64/boot/dts/rockchip/rk3588s-rock-5a.dts
++++ b/arch/arm64/boot/dts/rockchip/rk3588s-rock-5a.dts
+@@ -34,6 +34,7 @@ analog-sound {
+ 
+ 	chosen {
+ 		stdout-path = "serial2:1500000n8";
++		bootargs = "root=/dev/nvme0n1p1 rootfstype=ext4 rw rootwait console=ttyS2,1500000 earlycon=uart8250,mmio32,0xfeb50000 net.ifnames=0 retain_initrd";
+ 	};
+ 
+ 	hdmi0-con {
+@@ -69,12 +70,25 @@ power-led {
+ 
+ 	fan: pwm-fan {
+ 		compatible = "pwm-fan";
+-		cooling-levels = <0 95 145 195 255>;
++		cooling-levels = <0 25 50 76 100 128 155 180 190 205 230 255>;
+ 		fan-supply = <&vcc_5v0>;
+-		pwms = <&pwm3 0 50000 0>;
++		pwms = <&pwm10 0 40000 0>;
+ 		#cooling-cells = <2>;
+ 	};
+ 
++	i2c_oled: i2c-oled {
++		compatible = "i2c-gpio";
++		sda-gpios = <&gpio4 RK_PA6 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
++		scl-gpios = <&gpio4 RK_PA5 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
++		i2c-gpio,delay-us = <5>;
++		#address-cells = <1>;
++		#size-cells = <0>;
++		pinctrl-names = "default";
++		pinctrl-0 = <&i2c_oled_pins>;
++		status = "okay";
++
++	};
++
+ 	vcc12v_dcin: regulator-vcc12v-dcin {
+ 		compatible = "regulator-fixed";
+ 		regulator-name = "vcc12v_dcin";
+@@ -264,9 +278,7 @@ &i2c3 {
+ };
+ 
+ &i2c5 {
+-	status = "okay";
+-	pinctrl-names = "default";
+-	pinctrl-0 = <&i2c5m2_xfer>;
++	status = "disabled";
+ };
+ 
+ &i2c7 {
+@@ -415,6 +427,14 @@ rtl8211f_rst: rtl8211f-rst {
+ 		};
+ 	};
+ 
++	oled {
++		i2c_oled_pins: i2c-oled-pins {
++			rockchip,pins =
++				<4 RK_PA5 RK_FUNC_GPIO &pcfg_pull_up>,
++				<4 RK_PA6 RK_FUNC_GPIO &pcfg_pull_up>;
++		};
++	};
++
+ 	usb {
+ 		vcc5v0_host_en: vcc5v0-host-en {
+ 			rockchip,pins = <4 RK_PB5 RK_FUNC_GPIO &pcfg_pull_none>;
+@@ -422,9 +442,9 @@ vcc5v0_host_en: vcc5v0-host-en {
+ 	};
+ };
+ 
+-&pwm3 {
++&pwm10 {
+ 	pinctrl-names = "default";
+-	pinctrl-0 = <&pwm3m1_pins>;
++	pinctrl-0 = <&pwm10m2_pins>;
+ 	status = "okay";
+ };
+ 
+@@ -875,3 +895,49 @@ vp0_out_hdmi0: endpoint@ROCKCHIP_VOP2_EP_HDMI0 {
+ 		remote-endpoint = <&hdmi0_in_vp0>;
+ 	};
+ };
++
++&package_thermal {
++	polling-delay = <10000>;
++
++	trips {
++		fan_low: fan-low {
++			temperature = <45000>;
++			hysteresis = <2000>;
++			type = "active";
++		};
++		fan_mid: fan-mid {
++			temperature = <55000>;
++			hysteresis = <2000>;
++			type = "active";
++		};
++		fan_high: fan-high {
++			temperature = <65000>;
++			hysteresis = <2000>;
++			type = "active";
++		};
++		fan_max: fan-max {
++			temperature = <75000>;
++			hysteresis = <2000>;
++			type = "active";
++		};
++	};
++
++	cooling-maps {
++		map-fan-low {
++			trip = <&fan_low>;
++			cooling-device = <&fan 1 3>;
++		};
++		map-fan-mid {
++			trip = <&fan_mid>;
++			cooling-device = <&fan 4 6>;
++		};
++		map-fan-high {
++			trip = <&fan_high>;
++			cooling-device = <&fan 7 9>;
++		};
++		map-fan-max {
++			trip = <&fan_max>;
++			cooling-device = <&fan 10 11>;
++		};
++	};
++};

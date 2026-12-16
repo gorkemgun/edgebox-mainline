@@ -1,0 +1,4 @@
+# Hardware driver autoload is disabled on this box: the board DT is derived from
+# Radxa ROCK 5A and some of its HW drivers (HDMI/audio) hang the SoC when loaded.
+# Feature modules (overlay, nf_tables, bridge, wireguard, ...) still load on demand.
+# Delete this file to restore /usr/lib/udev/rules.d/80-drivers.rules.

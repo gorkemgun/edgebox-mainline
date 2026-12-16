@@ -1,0 +1,9 @@
+# Build outputs and vendor material never belong here
+*.fit
+*.bin
+*.img
+*.deb
+*.log
+Image*
+__pycache__/
+*.pyc

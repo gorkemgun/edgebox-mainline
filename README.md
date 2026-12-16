@@ -1,0 +1,185 @@
+# Mainline Linux on the VMOS Edge L1 (RK3588S)
+
+How I replaced the vendor BSP kernel (Linux 5.10, closed vendor additions) on my
+own VMOS Edge L1 box with a self-built mainline kernel and Debian 13, without
+external hardware and without modifying the vendor's signed bootloader. The
+reason is trust: the vendor kernel cannot be audited, and the box handles my own
+data and accounts.
+
+**Result**
+
+- Mainline Linux 7.3.9 (own build) with an own device tree, Debian 13 on NVMe.
+- The signed bootloader chain (idbloader, trust, U-Boot) is untouched; only the
+  eMMC `boot` partition changed. The vendor kernel never runs.
+- Boots on its own after reboots and power loss; no serial console needed.
+- Docker, WireGuard, KVM (VHE) and zram work.
+
+## The box and its boot chain
+
+- RK3588S, 32 GB RAM, 29.1 GiB eMMC, NVMe SSD. The device tree model string is
+  "Rockchip RK3588S MARSBOX".
+- **Secure boot is fused** (`fuse.programmed=1` on the vendor command line). The
+  BootROM only runs a vendor-signed idbloader, and in maskrom mode it only runs
+  vendor-signed loaders.
+- Rockchip U-Boot 2017.09, signed. `bootcmd=boot_fit` and
+  `CONFIG_ENV_IS_NOWHERE`, so the boot command cannot be changed persistently.
+- eMMC GPT: `uboot` 4M, `misc` 4M, **`boot` 64M (FIT)**, `recovery` 128M,
+  `backup` 32M, `rootfs` 3G, `userdata`.
+- The boot FIT contains `fdt`, `kernel`, `ramdisk` and `resource` images. The
+  configuration node is RSA-signed.
+- **Important detail:** at init, U-Boot reads the `resource` image from the boot
+  FIT, checks its hash and loads `rk-kernel.dtb` from it to `0x08300000`. Later
+  `boot_fit` uses the FDT that is already at that address
+  (`Loading fdt from 0x08300000 to 0x08300000`).
+
+## How it boots
+
+### 1. Getting past the signature: CVE-2021-27138
+
+This U-Boot is affected by FIT unit-address shadowing. If `/images/kernel@1`
+comes before `/images/kernel`, U-Boot verifies the signed configuration (which
+references `kernel`) but loads the data of `kernel@1`. The same works for
+`ramdisk@1`. The original nodes and the signature stay as they are.
+
+### 2. Getting the device tree in
+
+An `fdt@1` shadow does **not** help: U-Boot ignores it and uses the vendor DTB
+it placed at `0x08300000` during init.
+
+What works is the ramdisk shadow:
+
+- `ramdisk@1` carries **our DTB** as its data, and its `load` address is set to
+  `0x08300000`.
+- U-Boot loads ramdisk images before the FDT, so our DTB overwrites the vendor
+  DTB at the exact address that `boot_fit` then hands to the kernel.
+- The `resource` image must stay byte-for-byte intact. If its hash fails at
+  init, U-Boot never marks the kernel DTB as ready. `boot_fit` then copies the
+  FIT's own vendor `fdt` to `0x08300000` after the ramdisk and overwrites our
+  DTB. This failure is invisible when testing from RAM, because the `resource`
+  check is done against the partition, not against the FIT you load by hand.
+- There is no initramfs. U-Boot reports the "ramdisk" (our DTB) as the initrd,
+  so `retain_initrd` must be on the command line. Without it the kernel frees
+  that memory after failing to unpack it, the DTB gets overwritten and the boot
+  dies in `of_fdt_raw_init`.
+- The kernel mounts `root=/dev/nvme0n1p1` directly. These arguments come from
+  `/chosen/bootargs` in our DTB; U-Boot prepends a few of its own.
+
+`tools/make_fit.py` builds such a FIT from the vendor's boot FIT, a kernel
+`Image` and a DTB. It keeps every image it does not replace and checks all
+hashes in the result.
+
+### 3. Making it persistent
+
+1. Put the new FIT on the `userdata` partition (ext4) and test it from the
+   U-Boot prompt with `uboot/test-boot.txt`. This does not touch `boot`.
+2. Boot into the mainline kernel this way and write the FIT to the `boot`
+   partition from there (the vendor kernel keeps `boot` read-only):
+   ```sh
+   sudo dd if=edgebox.fit of=/dev/mmcblk0p3 bs=4M conv=fsync
+   sync; echo 3 | sudo tee /proc/sys/vm/drop_caches
+   sudo sha256sum /dev/mmcblk0p3 edgebox.fit   # must match
+   ```
+3. Reboot without touching the console, then also try a cold boot (power off
+   and on).
+
+## Building
+
+Kernel (v7.3.9 tree + `kernel/rk3588s-rock-5a-edgebox.dts.patch`, config
+`kernel/edgebox.config`):
+
+```sh
+cp edgebox.config .config
+make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- olddefconfig
+make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- -j$(nproc) Image modules dtbs
+make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- -j1 DPKG_FLAGS=-d bindeb-pkg
+```
+
+Always pass `ARCH=arm64`. One build without it silently rewrote `.config` for
+x86, and the following arm64 builds lost every Rockchip driver. `-j1` for
+`bindeb-pkg` avoids a directory race in `dtbs_install`; `DPKG_FLAGS=-d` skips the
+build-dependency check that asks for arm64 libssl in a cross build.
+
+FIT:
+
+```sh
+python3 tools/make_fit.py boot_orig.bin arch/arm64/boot/Image dtb/edgebox.dtb edgebox.fit
+```
+
+`dtb/edgebox.dtb` is the DTB that runs on the box. Install the
+`linux-image-*.deb` on the box for the modules, while running the same kernel
+build.
+
+## Root filesystem notes
+
+- Debian 12 was upgraded in place to 13 (back up first; it is a small rootfs).
+  In Debian 13 the Docker CLI is a separate package: `apt install docker-cli`.
+- **udev hardware driver autoloading is disabled**
+  (`rootfs/etc/udev/rules.d/80-drivers.rules`). The device tree is derived from
+  the Radxa ROCK 5A, and some of its hardware drivers (HDMI, audio codec) froze
+  the SoC when loaded as modules. Everything the box needs (NVMe, Ethernet,
+  PCIe, USB, I2C, PWM fan, thermal) is built in. Feature modules such as overlay,
+  nftables, bridge, veth, WireGuard and zram still load on demand.
+  `rootfs/etc/modules-load.d/docker.conf` loads what Docker expects at start.
+
+## Recovery
+
+### Serial console (preferred)
+
+The box has a console port with an on-board USB-UART, 1500000 8N1. That chip is
+powered by the box, so the serial device disappears during a power cycle;
+`tools/uboot_console.py` reopens the port for that reason.
+
+```sh
+python3 tools/uboot_console.py uboot/rollback.txt COM3
+# now power-cycle the box
+```
+
+This catches the U-Boot prompt and boots the original vendor FIT kept on
+`userdata`.
+
+### Maskrom (when the console is not usable)
+
+- Hold the reset button while powering on, **with the OTG USB port connected to
+  the PC**. Without USB, U-Boot boots the vendor recovery partition instead,
+  which may wipe data.
+- Generic loaders (Radxa, rkbin) fail at the 472 stage because of the
+  secure-boot fuse. A vendor-signed loader from an update image of a sibling
+  model works; `tools/extract_rkfw_loader.py` reads it from the RKFW header. Its
+  DDR blob version matches the one the box reports at boot.
+- With RKDevTool and the Rockusb driver:
+  1. *Advanced Function* → *Boot* = the loader → *Download*. This loads the
+     loader into RAM only.
+  2. Select *EMMC* → *Switch Storage* → *ReadFlashInfo* (0x3A40000 sectors).
+  3. Verify the address first: *ExportImage* with start `0x8000`, count `0x8`
+     must return the start of the FIT currently in `boot`.
+  4. *Download Image*: keep the **Loader row unchecked**. Add *EMMC*,
+     `0x00008000`, the FIT file, check *Write by Address*, then *Run*.
+     Addresses are 512-byte sectors.
+
+## Dead ends and lessons
+
+- `fdt@1`: ignored by this U-Boot (see above).
+- I patched the CPU clock driver to tolerate the vendor's
+  `assigned-clock-rates`. Those values only existed because the kernel had
+  silently been running with the vendor DTB.
+- A DTB embedded in the kernel image works in principle, but needs the memory
+  layout and the rest of `/chosen` copied in by hand. The ramdisk shadow is
+  simpler.
+- Test from RAM, but the final test must come from the partition, followed by a
+  cold boot.
+
+## Layout
+
+| Path | What |
+| --- | --- |
+| `tools/make_fit.py` | Builds the boot FIT (kernel@1 + DTB as ramdisk@1) |
+| `tools/uboot_console.py` | Catches the U-Boot prompt and runs commands |
+| `tools/serial_capture.py` | Passive console logger |
+| `tools/extract_rkfw_loader.py` | Extracts the signed loader from an RKFW image |
+| `kernel/` | Kernel config and device tree patch |
+| `dtb/edgebox.dtb` | The DTB in use |
+| `rootfs/` | Files added to the Debian root filesystem |
+| `uboot/` | Command files for `uboot_console.py` |
+
+Vendor firmware (boot FIT, loaders, update images), flashing tools, drivers and
+photos are deliberately not part of this repository.
