@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Adapt the box's vendor device tree (Rockchip BSP 5.10) to a Rockchip BSP 6.1 kernel.
 
-Usage: vendor_dtb_to_61.py VENDOR.dts RK3588S_DTSI OUT.dts
+Usage: vendor_dtb_to_61.py VENDOR.dts RK3588S_DTSI OUT.dts [--panthor]
 
 VENDOR.dts is a decompiled dump of the running vendor DT
 (dtc -I fs /proc/device-tree, or dtc -I dtb on /sys/firmware/fdt).
@@ -16,6 +16,12 @@ What it changes:
 - GPU: the 6.1 kbase driver binds "arm,mali-valhall", not "arm,mali-bifrost"
 - thermal zones without trips get a critical trip; 6.1 rejects trip-less zones
   and that takes down the whole tsadc driver (no temperatures, no throttling)
+
+With --panthor the GPU node is rewritten for the open-source panthor driver
+instead of kbase (same clocks, interrupts reordered to job/mmu/gpu, the OPP
+table of the 6.1 dtsi), and the GPU supply becomes always-on: the BSP power
+domain driver cannot enable it, so powering the GPU domain after the regulator
+was switched off as unused fails and the BSP panics (panic_on_set_idle).
 """
 import re
 import sys
@@ -89,9 +95,67 @@ def thermal_trips(src):
     return src[:start] + "".join(out) + src[end:]
 
 
+CLOCK_NAMES = {"clk_mali": "core", "clk_gpu_coregroup": "coregroup",
+               "clk_gpu_stacks": "stacks", "clk_gpu": "bus"}
+
+
+def cells(value):
+    return re.findall(r"0x[0-9a-f]+|\d+", value)
+
+
+def panthor_gpu(src, dtsi):
+    s = src.index("\tgpu: gpu@fb000000 {")
+    e = src.index("\n\t};", s)
+    node = src[s:e]
+
+    def get(name):
+        return re.search(r"\n\t\t%s = (.*?);" % re.escape(name), node, re.S)
+
+    def put(name, value):
+        nonlocal node
+        m = get(name)
+        node = node[:m.start(1)] + value + node[m.end(1):]
+
+    put("compatible", '"rockchip,rk3588-mali", "arm,mali-valhall-csf"')
+
+    irq_names = re.findall(r'"([^"]+)"', get("interrupt-names").group(1))
+    irqs = cells(get("interrupts").group(1))
+    by_name = {n.lower(): irqs[3 * i:3 * i + 3] for i, n in enumerate(irq_names)}
+    put("interrupts", "<%s>" % " ".join(c for n in ("job", "mmu", "gpu") for c in by_name[n]))
+    put("interrupt-names", '"job", "mmu", "gpu"')
+
+    clk_names = re.findall(r'"([^"]+)"', get("clock-names").group(1))
+    clk = cells(get("clocks").group(1))
+    clk_by = {CLOCK_NAMES[n]: clk[2 * i:2 * i + 2] for i, n in enumerate(clk_names)}
+    put("clock-names", ", ".join('"%s"' % CLOCK_NAMES[n] for n in clk_names))
+    put("assigned-clocks", "<%s>" % " ".join(clk_by["bus"] + clk_by["core"]))
+    put("assigned-clock-rates", "<198000000 200000000>")
+    put("operating-points-v2", "<&gpu_opp_panthor>")
+    supply = cells(get("mali-supply").group(1))[0]
+    node = re.sub(r"\n\t\tmem-supply = <[^>]*>;", "", node)
+
+    table = re.search(r"gpu_opp_table_panthor: opp-table \{(.*?)\n\t\t\};", dtsi, re.S).group(1)
+    opps = re.findall(r"opp-\d+ \{.*?\};", table, re.S)
+    node += ("\n\n\t\tgpu_opp_panthor: opp-table {\n\t\t\tcompatible = \"operating-points-v2\";\n"
+             + "\n".join("\t\t\t" + re.sub(r"\n\s*", "\n\t\t\t\t", o).replace("\t\t\t\t};", "\t\t\t};")
+                         for o in opps)
+             + "\n\t\t};")
+    src = src[:s] + node + src[e:]
+
+    # The GPU supply must stay on: the BSP power-domain driver does not enable it.
+    m = re.search(r"\n(\t+)phandle = <%s>;" % supply, src)
+    start = src.rfind("{", 0, m.start())
+    name = re.search(r'regulator-name = "[^"]*";', src[start:m.start()])
+    if name and "regulator-always-on" not in src[start:m.start()]:
+        at = start + name.end()
+        src = src[:at] + "\n%sregulator-always-on;" % m.group(1) + src[at:]
+    return src
+
+
 def main():
     src = open(sys.argv[1]).read()
     dtsi = open(sys.argv[2]).read()
+    use_panthor = "--panthor" in sys.argv[4:]
 
     for comp in ("xiaos,otpkey", "oled-ssd1312"):
         src = drop_nodes(src, comp)
@@ -108,6 +172,8 @@ def main():
     src = re.sub(r'(gpu@fb000000 \{.*?compatible = )"arm,mali-bifrost";',
                  r'\1"arm,mali-valhall";', src, count=1, flags=re.S)
     src = thermal_trips(src)
+    if use_panthor:
+        src = panthor_gpu(src, dtsi)
 
     open(sys.argv[3], "w").write(src)
 

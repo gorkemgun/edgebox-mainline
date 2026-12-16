@@ -11,8 +11,8 @@ data and accounts.
 - Two self-built kernels boot this way, with Debian 13 on NVMe:
   - mainline Linux 7.3.9 with a device tree derived from the Radxa ROCK 5A;
   - Rockchip's BSP 6.1 (Armbian `rk-6.1-rkr7.2`, built from source) with the
-    box's own device tree. This one is in use now: it brings the Mali kbase GPU
-    driver, the NPU and the video codecs. See
+    box's own device tree. This one is in use now: it brings GPU acceleration
+    for Android (panthor + Mesa), the NPU and the video codecs. See
     [Rockchip BSP 6.1](#rockchip-bsp-61-current).
 - The signed bootloader chain (idbloader, trust, U-Boot) is untouched; only the
   eMMC `boot` partition changed. The vendor kernel never runs.
@@ -154,9 +154,8 @@ its modules land in their own `/lib/modules` directory. A previous build stays
 bootable, and a kernel never loads modules from a differently configured build.
 Module versioning and signing are off, so mixing them would not be caught.
 
-GPU acceleration is not done yet. Mainline has the `panthor` driver for the
-Mali-G610, but the Mesa in the redroid images (24.0.8, also in redroid 15) is
-older than the first release with panthor support (24.1).
+For GPU acceleration in Android see
+[GPU in Android](#gpu-in-android-panthor--mesa-242) under the BSP 6.1 kernel.
 
 ## Rockchip BSP 6.1 (current)
 
@@ -168,9 +167,18 @@ source. No vendor (VMOS) code is involved; the source is
 `rk-6.1-rkr7.2` (6.1.172).
 
 **Config** (`kernel/edgebox-6.1.config`): Armbian's
-`linux-rk35xx-vendor.config` plus `LOCALVERSION="-eb61"`, `WERROR` off (the
-tree builds with GCC 15 otherwise) and `INET_DIAG_DESTROY`. That config already
-has everything the Android container and Docker need. Two traps:
+`linux-rk35xx-vendor.config` plus `LOCALVERSION="-eb62"`, `WERROR` off (the
+tree builds with GCC 15 otherwise), `INET_DIAG_DESTROY` and `ASHMEM`. That
+config already has everything the Android container and Docker need.
+
+**ashmem** (`kernel/ashmem-6.1.patch`): Android 15 creates shared memory with
+`memfd_create(..., MFD_NOEXEC_SEAL)`. That flag arrived in Linux 6.3, so on 6.1
+it fails with `EINVAL` and Android falls back to `/dev/ashmem`, which this tree
+does not have; `system_server` then dies with `Failed to create ashmem`. The
+patch adds the ashmem driver from the Android common kernel (android14-6.1),
+with one `vm_flags_clear()` call rewritten for 6.1.
+
+Two traps:
 
 - The tree has two kbase copies, `drivers/gpu/arm/bifrost` and
   `drivers/gpu/arm/valhall`. Armbian builds `valhall` (g29p1) into the kernel,
@@ -189,6 +197,7 @@ come from boot failures on 6.1:
 | `dw-pcie: Missing *config* reg space`, no NVMe, root never mounts | 6.1 wants the PCIe config space as a third `"config"` reg entry | copy `reg`/`reg-names`/`ranges` from the 6.1 `rk3588s.dtsi` |
 | no `/dev/mali0`, GPU device unbound | the 6.1 kbase binds `arm,mali-valhall` | change the GPU `compatible` |
 | no thermal zones, fan stuck at full speed, no throttling | 6.1 rejects thermal zones without trips (`Incorrect number of thermal trips`), which fails the whole tsadc driver | add a critical trip to each such zone |
+| panic `failed to get ack on domain 'gpu'` when panthor loads late | the GPU supply was switched off as unused and the BSP power domain driver cannot turn it back on | `--panthor`: GPU supply always-on |
 
 **Root filesystem** for 6.1:
 
@@ -202,6 +211,46 @@ come from boot failures on 6.1:
   `MACAddress=` keeps it stable.
 - Install each kernel's `linux-image` package; the unique `LOCALVERSION` keeps
   mainline and BSP modules apart, so both kernels stay bootable.
+
+### GPU in Android (panthor + Mesa 24.2)
+
+The vendor kbase driver works on 6.1 (`/dev/mali0`), but Android's Mali EGL
+blob also needs Rockchip's matching gralloc, which is not available. The
+open-source route works instead:
+
+- Kernel: the `panthor` driver (Armbian backported it to this 6.1). Convert the
+  DT with `tools/vendor_dtb_to_61.py ... --panthor`; the GPU node gets the
+  panthor binding and the GPU supply becomes always-on. Without that, the BSP
+  power-domain driver tries to power the GPU domain after the regulator was
+  switched off as unused (about 30 s after boot), gets no ack and panics
+  (`failed to get ack on domain 'gpu'`, `panic_on_set_idle`).
+  `rootfs/etc/systemd/system/panthor-load.service` loads the module on 6.1
+  only. Firmware: `firmware-misc-nonfree` (`arm/mali/arch10.8/mali_csffw.bin`).
+- Userspace: Mesa 24.2 built for Android 15 by the
+  [rk-docker](https://github.com/rk-docker) project
+  (`device_redroid-prebuilts`, branch `redroid-15.0.0`). The redroid images
+  ship Mesa 24.0.8, which predates panthor support.
+- Container: `redroid/redroid:15.0.0_64only-latest` with these files from
+  `prebuilts/aarch64/lib` bind-mounted over `/vendor/lib64`:
+
+  | prebuilt | container path |
+  | --- | --- |
+  | `libgallium_dri.so` | `libgallium_dri.so` (new; EGL and gbm link it directly) |
+  | `dri/libgallium_dri.so` | `dri/libgallium_dri.so` |
+  | `egl/libEGL_mesa.so.1.0.0`, `egl/libGLESv2_mesa.so.2.0.0` | `egl/libEGL_mesa.so`, `egl/libGLESv2_mesa.so` |
+  | `libglapi.so.0.0.0`, `libgbm.so.1.0.0`, `libdrm.so.2.4.0`, `libc++_shared.so` | `libglapi.so.0`, `libgbm.so.1`, `libdrm.so.2`, `libc++_shared.so` |
+  | `hw/gralloc.gbm.so`, `hw/gralloc.cros.so`, `hw/hwcomposer.redroid.so` | same names under `hw/` |
+  | `hw/libvulkan_panfrost.so` | `hw/vulkan.panfrost.so` |
+
+  Boot arguments: `androidboot.redroid_gpu_mode=host` and
+  `androidboot.redroid_gpu_node=/dev/dri/renderDNNN` (the panthor node). The
+  node must be given explicitly because redroid's GPU script does not know the
+  `panthor` driver name. Result: `GLES: Mesa, Mali-G610 (Panfrost), OpenGL ES
+  3.1 Mesa 24.2.0`.
+- Run Android containers in a private cgroup namespace (Docker's default). With
+  `--cgroupns=host`, Android's `netd` attaches its BPF programs to the host's
+  root cgroup: they then apply to every host process, and any other Android
+  container's `netd` fails to attach (`EPERM`) and crash-loops.
 
 ## Recovery
 

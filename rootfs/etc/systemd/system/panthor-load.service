@@ -1,0 +1,12 @@
+[Unit]
+Description=Load the panthor GPU driver on the Rockchip BSP 6.1 kernel
+After=systemd-modules-load.service
+Before=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'case $(uname -r) in 6.1.*) modprobe panthor ;; esac'
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
