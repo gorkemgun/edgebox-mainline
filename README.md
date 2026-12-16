@@ -119,7 +119,39 @@ build.
   the SoC when loaded as modules. Everything the box needs (NVMe, Ethernet,
   PCIe, USB, I2C, PWM fan, thermal) is built in. Feature modules such as overlay,
   nftables, bridge, veth, WireGuard and zram still load on demand.
-  `rootfs/etc/modules-load.d/docker.conf` loads what Docker expects at start.
+  `rootfs/etc/modules-load.d/docker.conf` loads what Docker expects at start;
+  `android.conf` is described below.
+
+## Android containers
+
+The box runs Android 14 in a Docker container (redroid-based) with software
+rendering. Moving it from the vendor kernel to mainline needed these kernel and
+host changes:
+
+- `CONFIG_PSI=y`: without pressure stall information, `lmkd` crash-loops and
+  `system_server` floods its socket. Boot went from 70 s to 9 s and SystemUI
+  stopped dying.
+- Policy routing (`IP_ADVANCED_ROUTER`, `IP_MULTIPLE_TABLES`,
+  `IPV6_MULTIPLE_TABLES`): `netd` puts every network in its own routing table.
+  Without it there is no default route inside Android.
+- The netfilter matches and targets `netd` uses (owner, bpf, socket,
+  mark/connmark, quota, NFLOG, IDLETIMER, ...), the legacy iptables tables,
+  `NET_KEY`/`XFRM_USER`, tc `cls_bpf`/`act_bpf`, `INET_DIAG_DESTROY`.
+- The container's iptables-legacy runs in its own network namespace, and from
+  there the kernel does not autoload table or match modules. They are loaded on
+  the host at boot: `rootfs/etc/modules-load.d/android.conf`.
+- dma-buf heaps (`system_heap`, `cma_heap`, also in that file): graphics and
+  codec buffers are allocated from them. Without them the screen stays black
+  and screen mirroring has no video encoder.
+
+Each kernel build gets its own `CONFIG_LOCALVERSION` (for example `-eb15`), so
+its modules land in their own `/lib/modules` directory. A previous build stays
+bootable, and a kernel never loads modules from a differently configured build.
+Module versioning and signing are off, so mixing them would not be caught.
+
+GPU acceleration is not done yet. Mainline has the `panthor` driver for the
+Mali-G610, but the Mesa in the redroid images (24.0.8, also in redroid 15) is
+older than the first release with panthor support (24.1).
 
 ## Recovery
 
