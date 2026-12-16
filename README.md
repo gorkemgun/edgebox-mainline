@@ -8,11 +8,16 @@ data and accounts.
 
 **Result**
 
-- Mainline Linux 7.3.9 (own build) with an own device tree, Debian 13 on NVMe.
+- Two self-built kernels boot this way, with Debian 13 on NVMe:
+  - mainline Linux 7.3.9 with a device tree derived from the Radxa ROCK 5A;
+  - Rockchip's BSP 6.1 (Armbian `rk-6.1-rkr7.2`, built from source) with the
+    box's own device tree. This one is in use now: it brings the Mali kbase GPU
+    driver, the NPU and the video codecs. See
+    [Rockchip BSP 6.1](#rockchip-bsp-61-current).
 - The signed bootloader chain (idbloader, trust, U-Boot) is untouched; only the
   eMMC `boot` partition changed. The vendor kernel never runs.
 - Boots on its own after reboots and power loss; no serial console needed.
-- Docker, WireGuard, KVM (VHE) and zram work.
+- Docker, WireGuard, KVM (VHE), zram and an Android container work.
 
 ## The box and its boot chain
 
@@ -153,6 +158,51 @@ GPU acceleration is not done yet. Mainline has the `panthor` driver for the
 Mali-G610, but the Mesa in the redroid images (24.0.8, also in redroid 15) is
 older than the first release with panthor support (24.1).
 
+## Rockchip BSP 6.1 (current)
+
+The boot method above does not care which kernel it carries. The mainline
+kernel has no driver for the vendor's Mali GPU userspace, the NPU or the
+hardware video codecs, so the box now runs Rockchip's BSP 6.1, built from
+source. No vendor (VMOS) code is involved; the source is
+[armbian/linux-rockchip](https://github.com/armbian/linux-rockchip), branch
+`rk-6.1-rkr7.2` (6.1.172).
+
+**Config** (`kernel/edgebox-6.1.config`): Armbian's
+`linux-rk35xx-vendor.config` plus `LOCALVERSION="-eb61"`, `WERROR` off (the
+tree builds with GCC 15 otherwise) and `INET_DIAG_DESTROY`. That config already
+has everything the Android container and Docker need. Two traps:
+
+- The tree has two kbase copies, `drivers/gpu/arm/bifrost` and
+  `drivers/gpu/arm/valhall`. Armbian builds `valhall` (g29p1) into the kernel,
+  including the CSF firmware (`MALI_CSF_INCLUDE_FW`). Enabling `bifrost` as well
+  makes the link fail with duplicate symbols.
+- Do not build `bindeb-pkg` with `-j`; `dtbs_install` races.
+
+**Device tree**: the box's own vendor DT is the best hardware description
+(PMIC rails, CPU regulators, GPU supply, fan curve, PCIe power). Dump it from
+the running vendor system and convert it with `tools/vendor_dtb_to_61.py`,
+which also strips the dumped serial number and MAC address. The changes it makes
+come from boot failures on 6.1:
+
+| Symptom on 6.1 | Cause | Fix |
+| --- | --- | --- |
+| `dw-pcie: Missing *config* reg space`, no NVMe, root never mounts | 6.1 wants the PCIe config space as a third `"config"` reg entry | copy `reg`/`reg-names`/`ranges` from the 6.1 `rk3588s.dtsi` |
+| no `/dev/mali0`, GPU device unbound | the 6.1 kbase binds `arm,mali-valhall` | change the GPU `compatible` |
+| no thermal zones, fan stuck at full speed, no throttling | 6.1 rejects thermal zones without trips (`Incorrect number of thermal trips`), which fails the whole tsadc driver | add a critical trip to each such zone |
+
+**Root filesystem** for 6.1:
+
+- The console is the FIQ debugger, `console=ttyFIQ0`.
+- The fan driver (`pwm_fan`) is a module here and hardware autoload is off:
+  `rootfs/etc/modules-load.d/marsbox.conf`. With it the fan follows the vendor
+  curve (`rockchip,temp-trips`, 38 to 70 °C).
+- The BSP Ethernet driver takes its MAC from the device tree or the Rockchip
+  vendor storage, so the address (and the DHCP lease) changes between kernels.
+  A systemd `.link` file matching `Path=platform-fe1c0000.ethernet` with a fixed
+  `MACAddress=` keeps it stable.
+- Install each kernel's `linux-image` package; the unique `LOCALVERSION` keeps
+  mainline and BSP modules apart, so both kernels stay bootable.
+
 ## Recovery
 
 ### Serial console (preferred)
@@ -208,8 +258,9 @@ This catches the U-Boot prompt and boots the original vendor FIT kept on
 | `tools/uboot_console.py` | Catches the U-Boot prompt and runs commands |
 | `tools/serial_capture.py` | Passive console logger |
 | `tools/extract_rkfw_loader.py` | Extracts the signed loader from an RKFW image |
-| `kernel/` | Kernel config and device tree patch |
-| `dtb/edgebox.dtb` | The DTB in use |
+| `tools/vendor_dtb_to_61.py` | Adapts the vendor device tree to the BSP 6.1 kernel |
+| `kernel/` | Kernel configs (mainline, BSP 6.1) and the mainline DT patch |
+| `dtb/edgebox.dtb` | DTB for the mainline kernel (the 6.1 one is generated from your own dump) |
 | `rootfs/` | Files added to the Debian root filesystem |
 | `uboot/` | Command files for `uboot_console.py` |
 
